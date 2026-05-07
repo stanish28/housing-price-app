@@ -16,3 +16,7 @@ venv/
 # Editor
 .vscode/
 .idea/
+
+# Trained model artifacts — regenerate with `python -m src.train`
+models/*.pkl
+
