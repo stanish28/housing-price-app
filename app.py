@@ -11,6 +11,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from src.calibration import CALIBRATION
 from src.predict import (
     MODEL_CHOICES,
     load_metrics,
@@ -78,6 +79,20 @@ with st.sidebar:
         "Model", list(MODEL_CHOICES.keys()), index=2  # default XGBoost
     )
 
+    st.divider()
+    st.subheader("Inflate to today's $")
+    inflate = st.toggle(
+        f"Apply FHFA HPI calibration (×{CALIBRATION.multiplier:.3f})",
+        value=False,
+        help=(
+            f"The Ames dataset spans 2006–2010. This toggle scales every dollar "
+            f"value by the FHFA All-Transactions HPI ratio between the sales-weighted "
+            f"training average ({CALIBRATION.training_avg_hpi:.1f}) and the latest "
+            f"available index ({CALIBRATION.latest_hpi:.2f}, {CALIBRATION.latest_period}). "
+            f"Single MSA-wide scalar — does not capture neighborhood-level drift."
+        ),
+    )
+
 user_inputs = {
     "GrLivArea": gr_liv_area,
     "LotArea": lot_area,
@@ -91,9 +106,17 @@ user_inputs = {
     "Neighborhood": neighborhood,
 }
 
-predicted = predict_price(user_inputs, model_label)
-nbhd_prices = df.loc[df["Neighborhood"] == neighborhood, "SalePrice"]
-nbhd_mean = float(nbhd_prices.mean()) if len(nbhd_prices) else float(df["SalePrice"].mean())
+raw_predicted = predict_price(user_inputs, model_label)
+raw_nbhd_prices = df.loc[df["Neighborhood"] == neighborhood, "SalePrice"]
+
+scale = CALIBRATION.multiplier if inflate else 1.0
+era_label = CALIBRATION.latest_period if inflate else "2006–2010 (training era)"
+
+predicted = raw_predicted * scale
+nbhd_prices = raw_nbhd_prices * scale
+nbhd_mean = (
+    float(nbhd_prices.mean()) if len(nbhd_prices) else float(df["SalePrice"].mean()) * scale
+)
 delta = predicted - nbhd_mean
 
 # ─── Tabs ───────────────────────────────────────────────────────────────────
@@ -102,10 +125,26 @@ tab_pred, tab_imp, tab_models, tab_eda = st.tabs(
 )
 
 with tab_pred:
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Predicted price", f"${predicted:,.0f}", delta=f"{delta:+,.0f} vs neighborhood")
     c2.metric(f"{neighborhood} avg", f"${nbhd_mean:,.0f}")
     c3.metric("Model", model_label)
+    c4.metric("Dollar era", era_label)
+
+    if inflate:
+        st.info(
+            f"Prices scaled by **×{CALIBRATION.multiplier:.3f}** using FHFA All-Transactions "
+            f"HPI for the Ames, IA MSA "
+            f"({CALIBRATION.training_avg_hpi:.1f} → {CALIBRATION.latest_hpi:.2f}, "
+            f"{CALIBRATION.latest_period}). Raw model output: "
+            f"**${raw_predicted:,.0f}** in training-era dollars. "
+            f"[Source]({CALIBRATION.source_url})"
+        )
+    else:
+        st.caption(
+            "Predictions shown in 2006–2010 dollars (the training era). "
+            "Toggle **Inflate to today's $** in the sidebar to apply the FHFA HPI calibration."
+        )
 
     st.subheader(f"How this property compares in {neighborhood}")
     if len(nbhd_prices) >= 1:
@@ -143,12 +182,22 @@ with tab_imp:
                 "Switch to Random Forest or XGBoost in the sidebar.")
 
 with tab_models:
-    st.subheader("Test-set performance across models")
+    st.subheader(f"Test-set performance across models — {era_label}")
     rows = []
     for name, scores in metrics["models"].items():
         label = next(k for k, v in MODEL_CHOICES.items() if v == name)
-        rows.append({"Model": label, **scores})
+        rows.append({
+            "Model": label,
+            "rmse": scores["rmse"] * scale,
+            "mae": scores["mae"] * scale,
+            "r2": scores["r2"],  # scale-invariant
+        })
     perf = pd.DataFrame(rows)
+    if inflate:
+        st.caption(
+            f"RMSE and MAE scaled by ×{CALIBRATION.multiplier:.3f} (FHFA HPI). "
+            "R² is unchanged — it is a scale-invariant metric."
+        )
     st.dataframe(
         perf.style.format({"rmse": "${:,.0f}", "mae": "${:,.0f}", "r2": "{:.3f}"}),
         use_container_width=True,
@@ -169,16 +218,19 @@ with tab_models:
     )
 
 with tab_eda:
-    st.subheader("Sale price distribution")
+    df_eda = df.copy()
+    df_eda["SalePrice"] = df_eda["SalePrice"] * scale
+
+    st.subheader(f"Sale price distribution — {era_label}")
     st.plotly_chart(
-        px.histogram(df, x="SalePrice", nbins=50, title="All Ames sales"),
+        px.histogram(df_eda, x="SalePrice", nbins=50, title="All Ames sales"),
         use_container_width=True,
     )
 
-    st.subheader("Price by neighborhood")
-    order = df.groupby("Neighborhood")["SalePrice"].median().sort_values().index.tolist()
+    st.subheader(f"Price by neighborhood — {era_label}")
+    order = df_eda.groupby("Neighborhood")["SalePrice"].median().sort_values().index.tolist()
     st.plotly_chart(
-        px.box(df, x="Neighborhood", y="SalePrice", category_orders={"Neighborhood": order}),
+        px.box(df_eda, x="Neighborhood", y="SalePrice", category_orders={"Neighborhood": order}),
         use_container_width=True,
     )
 
